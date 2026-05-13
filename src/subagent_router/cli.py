@@ -30,6 +30,7 @@ from .activation import (
     DEEPSEEK_SKILL,
     DEEPSEEK_SLASH_COMMAND,
     EXPLORER_AGENT,
+    MAIN_AGENT,
     REVIEWER_AGENT,
     WORKER_AGENT,
     normalize_profile,
@@ -144,6 +145,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = subcommands.add_parser("run", help="start the proxy for one command")
     add_common_settings_args(run)
+    run.add_argument("--main-agent", action="store_true", help="enable main-agent mode with model_provider/model overrides")
+    run.add_argument("--main-model", default=None, metavar="MODEL", help="main-agent model override")
     run.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run after --")
     run.set_defaults(handler=cmd_run)
 
@@ -188,6 +191,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Only affects --mode default."
         ),
     )
+    init.add_argument("--main-agent", action="store_true", help="enable main-agent mode with OpenAI-compatible default model in config.toml")
+    init.add_argument("--main-model", default=None, metavar="MODEL", help="main-agent model (default: gpt-4o)")
     init.set_defaults(handler=cmd_init)
 
     service = subcommands.add_parser("install-service", help="write a systemd user service")
@@ -574,6 +579,22 @@ def cmd_tui(args: argparse.Namespace) -> int:
             })
         return False, "unknown model role"
 
+    def apply_main_agent_model(new_model):
+        ok, error = patch_remote_config({"main_agent_model": new_model})
+        if not ok:
+            return ok, error
+        try:
+            _write_provider_config(
+                codex_home,
+                proxy_url,
+                force=True,
+                main_agent=bool(new_model),
+                main_model=new_model or "gpt-4o",
+            )
+        except Exception as exc:
+            return False, f"updated router runtime but failed to update Codex config: {exc}"
+        return True, None
+
     def _agent_type_from_entry(entry):
         agent_type = entry.get("agent_type")
         if agent_type:
@@ -684,6 +705,7 @@ def cmd_tui(args: argparse.Namespace) -> int:
         activity_table.add_column("Status")
         activity_table.add_column("Provider")
         activity_table.add_column("Agent")
+        activity_table.add_column("Latency", justify="right")
         activity_table.add_column("Toks (in/cache/out)", justify="right")
         activity_table.add_column("Cost", justify="right")
 
@@ -711,7 +733,9 @@ def cmd_tui(args: argparse.Namespace) -> int:
                     else:
                         t_str = ""
 
-                    activity_table.add_row(ts, status, entry.get("provider", "???"), _agent_type_from_entry(entry), t_str, f"${entry.get('estimated_cost_usd', 0.0):.4f}")
+                    latency_ms = entry.get("latency_ms")
+                    lat_str = f"[green]{latency_ms}ms[/green]" if latency_ms else ""
+                    activity_table.add_row(ts, status, entry.get("provider", "???"), _agent_type_from_entry(entry), lat_str, t_str, f"${entry.get('estimated_cost_usd', 0.0):.4f}")
             except Exception:
                 activity_table.add_row("", "[yellow]Audit log error[/yellow]", "", "", "", "")
         else:
@@ -896,6 +920,10 @@ def cmd_tui(args: argparse.Namespace) -> int:
                 p_val += f" [dim]on {p_provider}[/dim]"
             config_info.add_row(f"[bold]{role_name}:[/bold]", p_val)
 
+        # Main Agent model (from runtime config, not provider-specific)
+        main_agent_model = cfg.get("main_agent_model") if remote else settings.main_agent_model
+        config_info.add_row("[bold]Main Agent:[/bold]", f"[cyan]{main_agent_model or 'default'}[/cyan]")
+
         config_info.add_row("[bold]Budget Mode:[/bold]", f"[yellow]{current_mode}[/yellow]")
         config_info.add_row("[bold]Fallbacks:[/bold]", f"[dim]{', '.join(settings.fallback_providers) or 'none'}[/dim]")
 
@@ -1010,11 +1038,20 @@ def cmd_tui(args: argparse.Namespace) -> int:
                 return _provider_message_from_value(parsed)
             return ""
         def _error_detail(entry):
+            def _salient_error_text(value):
+                text = str(value)
+                for prefix in (
+                    "provider transport error:",
+                    "provider rejected request:",
+                ):
+                    if text.startswith(prefix):
+                        return text[len(prefix):].strip()
+                return text
             for key in ("message", "error", "reason"):
                 value = entry.get(key)
                 if value:
                     nested = _provider_message_from_value(value)
-                    return nested or str(value)
+                    return nested or _salient_error_text(value)
             chain = entry.get("fallback_chain") or []
             for attempt in reversed(chain):
                 if not isinstance(attempt, dict):
@@ -1087,10 +1124,11 @@ def cmd_tui(args: argparse.Namespace) -> int:
         # Activity table
         activity_table = Table(box=None, expand=True, header_style="bold magenta")
         activity_table.add_column("Time", style="dim", width=10)
-        activity_table.add_column("Status", width=28)
-        activity_table.add_column("Provider", width=15)
-        activity_table.add_column("Agent", width=10)
-        activity_table.add_column("Model", width=25)
+        activity_table.add_column("Status", width=28, no_wrap=True)
+        activity_table.add_column("Provider", width=12)
+        activity_table.add_column("Agent", width=8)
+        activity_table.add_column("Model", width=18)
+        activity_table.add_column("Latency", justify="right", width=8)
         activity_table.add_column("Toks (in/cache/out)", justify="right")
         activity_table.add_column("Req Cost", justify="right")
 
@@ -1124,6 +1162,16 @@ def cmd_tui(args: argparse.Namespace) -> int:
                         t_str = f"[cyan]{counts['input']}[/cyan] / [green]{counts['cached']}[/green] / [magenta]{counts['output']}[/magenta]"
                     else:
                         t_str = ""
+                    latency_ms = entry.get("latency_ms")
+                    if isinstance(latency_ms, (int, float)):
+                        if latency_ms >= 15000:
+                            lat_str = f"[red]{int(latency_ms)}ms[/red]"
+                        elif latency_ms >= 5000:
+                            lat_str = f"[yellow]{int(latency_ms)}ms[/yellow]"
+                        else:
+                            lat_str = f"[green]{int(latency_ms)}ms[/green]"
+                    else:
+                        lat_str = ""
 
                     activity_table.add_row(
                         ts,
@@ -1131,13 +1179,14 @@ def cmd_tui(args: argparse.Namespace) -> int:
                         entry.get("provider", "???"),
                         _agent_type_from_entry(entry),
                         str(entry.get("model", "???")),
+                        lat_str,
                         t_str,
                         f"${entry.get('estimated_cost_usd', 0.0):.4f}",
                     )
             except Exception:
-                activity_table.add_row("", "[yellow]Audit log error[/yellow]", "", "", "", "", "")
+                activity_table.add_row("", "[yellow]Audit log error[/yellow]", "", "", "", "", "", "")
         else:
-            activity_table.add_row("", "[dim]No activity yet[/dim]", "", "", "", "", "")
+            activity_table.add_row("", "[dim]No activity yet[/dim]", "", "", "", "", "", "")
 
         # Footer text — context-sensitive
         if state.menu == "provider":
@@ -1154,10 +1203,13 @@ def cmd_tui(args: argparse.Namespace) -> int:
                 opts.append(f"[{i+1}] {profile}{marker}")
             footer_text = "[bold yellow]Switch Delegation Profile:[/bold yellow] " + "  ".join(opts) + "  [0] Back"
         elif state.menu == "model_role":
-            footer_text = "[bold yellow]Assign Model to Role:[/bold yellow] [1] Global Default  [2] Explorer  [3] Worker  [4] Reviewer  [Any] Back"
+            footer_text = "[bold yellow]Assign Model to Role:[/bold yellow] [1] Global Default  [2] Explorer  [3] Worker  [4] Reviewer  [5] Main Agent  [Any] Back"
         elif state.menu == "model":
-            footer_text = f"[bold yellow]{state.model_menu_role.upper()} model for {state.model_menu_provider}:[/bold yellow] "
+            role_label = "Main Agent" if state.model_menu_role == "main_agent" else state.model_menu_role.upper()
+            footer_text = f"[bold yellow]{role_label} model for {state.model_menu_provider}:[/bold yellow] "
             opts = []
+            if state.model_menu_role == "main_agent":
+                opts.append("[0] Default")
             for i, opt in enumerate(state.model_menu_options[:9]):
                 opts.append(f"[{i+1}] {opt}")
             footer_text += "  ".join(opts) + r"  [white]\[M] Manual[/white]  [Any] Back"
@@ -1315,7 +1367,8 @@ def cmd_tui(args: argparse.Namespace) -> int:
                                 "routing_policies": {
                                     "safe-default": {"provider": None, "model": None},
                                     "cheap-review": {"provider": None, "model": None}
-                                }
+                                },
+                                "main_agent_model": None
                             }
                             ok, error = patch_remote_config(updates)
                             if ok:
@@ -1327,10 +1380,10 @@ def cmd_tui(args: argparse.Namespace) -> int:
                                 state.message_expiry = now + 3
 
                     elif state.menu == "model_role":
-                        role_map = {"1": "default", "2": "explorer", "3": "worker", "4": "reviewer"}
+                        role_map = {"1": "default", "2": "explorer", "3": "worker", "4": "reviewer", "5": "main_agent"}
                         if ch in role_map:
                             state.model_menu_role = role_map[ch]
-                            # Start fetching
+                            # Start fetching models from the provider
                             remote = state.last_config or {}
                             cp = remote.get("provider") or settings.provider
                             state.model_menu_provider = cp
@@ -1393,17 +1446,37 @@ def cmd_tui(args: argparse.Namespace) -> int:
                             state.menu = "main"
 
                     elif state.menu == "model":
-                        if ch.isdigit() and 1 <= int(ch) <= len(state.model_menu_options):
-                            new_model = state.model_menu_options[int(ch) - 1]
-                            pname = state.model_menu_provider
-                            ok, error = apply_model_assignment(pname, new_model, state.model_menu_role)
+                        if state.model_menu_role == "main_agent" and ch in {"0", "d"}:
+                            ok, error = apply_main_agent_model(None)
                             if ok:
                                 state.last_config = get_remote_config()
-                                state.message = f"[green]{state.model_menu_role} model → {new_model}[/green]"
+                                state.message = "[green]Main Agent model -> default[/green]"
                                 state.message_expiry = now + 2
                             else:
-                                state.message = f"[red]Failed to update model: {error}[/red]"
+                                state.message = f"[red]Failed to reset Main Agent model: {error}[/red]"
                                 state.message_expiry = now + 3
+                            state.menu = "main"
+                        elif ch.isdigit() and 1 <= int(ch) <= len(state.model_menu_options):
+                            new_model = state.model_menu_options[int(ch) - 1]
+                            if state.model_menu_role == "main_agent":
+                                ok, error = apply_main_agent_model(new_model)
+                                if ok:
+                                    state.last_config = get_remote_config()
+                                    state.message = f"[green]Main Agent model → {new_model}[/green]"
+                                    state.message_expiry = now + 2
+                                else:
+                                    state.message = f"[red]Failed to update Main Agent model: {error}[/red]"
+                                    state.message_expiry = now + 3
+                            else:
+                                pname = state.model_menu_provider
+                                ok, error = apply_model_assignment(pname, new_model, state.model_menu_role)
+                                if ok:
+                                    state.last_config = get_remote_config()
+                                    state.message = f"[green]{state.model_menu_role} model → {new_model}[/green]"
+                                    state.message_expiry = now + 2
+                                else:
+                                    state.message = f"[red]Failed to update model: {error}[/red]"
+                                    state.message_expiry = now + 3
                             state.menu = "main"
                         elif ch == 'm':
                             state.menu = "model_input"
@@ -1416,16 +1489,26 @@ def cmd_tui(args: argparse.Namespace) -> int:
                             state.model_input = state.model_input[:-1]
                         elif choice == '\r' or choice == '\n':  # enter
                             if state.model_input:
-                                pname = state.model_menu_provider
                                 new_model = state.model_input
-                                ok, error = apply_model_assignment(pname, new_model, state.model_menu_role)
-                                if ok:
-                                    state.last_config = get_remote_config()
-                                    state.message = f"[green]{state.model_menu_role} model → {new_model}[/green]"
-                                    state.message_expiry = now + 2
+                                if state.model_menu_role == "main_agent":
+                                    ok, error = apply_main_agent_model(new_model)
+                                    if ok:
+                                        state.last_config = get_remote_config()
+                                        state.message = f"[green]Main Agent model → {new_model}[/green]"
+                                        state.message_expiry = now + 2
+                                    else:
+                                        state.message = f"[red]Failed to update Main Agent model: {error}[/red]"
+                                        state.message_expiry = now + 3
                                 else:
-                                    state.message = f"[red]Failed to update model: {error}[/red]"
-                                    state.message_expiry = now + 3
+                                    pname = state.model_menu_provider
+                                    ok, error = apply_model_assignment(pname, new_model, state.model_menu_role)
+                                    if ok:
+                                        state.last_config = get_remote_config()
+                                        state.message = f"[green]{state.model_menu_role} model → {new_model}[/green]"
+                                        state.message_expiry = now + 2
+                                    else:
+                                        state.message = f"[red]Failed to update model: {error}[/red]"
+                                        state.message_expiry = now + 3
                             state.menu = "main"
                         elif choice == '\x1b':  # escape
                             state.menu = "model"
@@ -1588,6 +1671,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("run: expected a command after --", file=sys.stderr)
         return 2
     settings = settings_from_args(args, ephemeral_port=True)
+    main_agent = getattr(args, "main_agent", False)
+    main_model = getattr(args, "main_model", None) or settings.main_agent_model
 
     proxy_env = {**os.environ, **settings.as_env(include_secrets=True)}
     proxy_proc = subprocess.Popen(
@@ -1605,7 +1690,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
         child_env.update(settings.as_env())
         result = subprocess.run(
-            inject_codex_overrides(command, settings),
+            inject_codex_overrides(command, settings, main_agent=main_agent, main_model=main_model),
             env=child_env,
         )
         return result.returncode
@@ -1814,6 +1899,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_init(args: argparse.Namespace) -> int:
     codex_home = Path(args.codex_home).expanduser().resolve()
     proxy_url = args.proxy_url.rstrip("/")
+    main_agent = args.main_agent
+    main_model = args.main_model or "gpt-4o"
     try:
         profile = normalize_profile(args.profile)
     except ValueError as exc:
@@ -1824,15 +1911,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     manifest = _load_manifest(codex_home)
 
     if args.mode == "default":
-        _init_default(codex_home, proxy_url, manifest, profile=profile, force=args.force)
+        _init_default(codex_home, proxy_url, manifest, profile=profile, force=args.force, main_agent=main_agent, main_model=main_model)
     elif args.mode == "opt-in":
         if args.profile is not None:
             print("warning: --profile is ignored with --mode opt-in; profile only affects --mode default", file=sys.stderr)
-        _init_opt_in(codex_home, proxy_url, manifest, force=args.force)
+        _init_opt_in(codex_home, proxy_url, manifest, force=args.force, main_agent=main_agent, main_model=main_model)
     elif args.mode == "provider-only":
         if args.profile is not None:
             print("warning: --profile is ignored with --mode provider-only; profile only affects --mode default", file=sys.stderr)
-        _init_provider_only(codex_home, proxy_url, manifest, force=args.force)
+        _init_provider_only(codex_home, proxy_url, manifest, force=args.force, main_agent=main_agent, main_model=main_model)
 
     _save_manifest(codex_home, manifest)
     return 0
@@ -1854,7 +1941,7 @@ def _switch_delegation_profile(
         normalized = normalize_profile(profile)
         codex_home.mkdir(parents=True, exist_ok=True)
         manifest = _load_manifest(codex_home)
-        _init_default(codex_home, proxy_url.rstrip("/"), manifest, profile=normalized, force=force)
+        _init_default(codex_home, proxy_url.rstrip("/"), manifest, profile=normalized, force=force, main_agent=False, main_model="gpt-4o")
         _save_manifest(codex_home, manifest)
     except Exception as exc:
         return False, str(profile), str(exc)
@@ -1869,7 +1956,7 @@ def _init_default(
     manifest: dict,
     *,
     profile: str,
-    force: bool,
+    force: bool, main_agent: bool = False, main_model: str = "gpt-4o",
 ) -> None:
     if profile == "manual":
         _init_manual(codex_home, proxy_url, manifest, force=force)
@@ -1916,7 +2003,7 @@ def _init_default(
     _write_router_agent_files(codex_home, manifest, force=force)
 
     # Write provider config block to config.toml.
-    _write_provider_config(codex_home, proxy_url, force=force)
+    _write_provider_config(codex_home, proxy_url, force=force, main_agent=main_agent, main_model=main_model)
 
 
 def _init_manual(
@@ -1924,7 +2011,7 @@ def _init_manual(
     proxy_url: str,
     manifest: dict,
     *,
-    force: bool,
+    force: bool, main_agent: bool = False, main_model: str = "gpt-4o",
 ) -> None:
     system_file = codex_home / "SUBAGENT_ROUTER_INSTRUCTIONS.md"
     prev_entry = manifest.get("files", {}).get("SUBAGENT_ROUTER_INSTRUCTIONS.md")
@@ -1952,7 +2039,7 @@ def _init_manual(
 
     manifest["delegation_profile"] = "manual"
     _write_router_agent_files(codex_home, manifest, force=force)
-    _write_provider_config(codex_home, proxy_url, force=force)
+    _write_provider_config(codex_home, proxy_url, force=force, main_agent=main_agent, main_model=main_model)
 
 
 def _init_opt_in(
@@ -1960,7 +2047,7 @@ def _init_opt_in(
     proxy_url: str,
     manifest: dict,
     *,
-    force: bool,
+    force: bool, main_agent: bool = False, main_model: str = "gpt-4o",
 ) -> None:
     skill_dir = codex_home / "skills" / "deepseek"
     skill_dir.mkdir(parents=True, exist_ok=True)
@@ -1989,7 +2076,7 @@ def _init_opt_in(
     _update_manifest_file_entry(manifest, "slash_commands/deepseek.md", DEEPSEEK_SLASH_COMMAND)
 
     _write_router_agent_files(codex_home, manifest, force=force)
-    _write_provider_config(codex_home, proxy_url, force=force)
+    _write_provider_config(codex_home, proxy_url, force=force, main_agent=main_agent, main_model=main_model)
 
 
 def _init_provider_only(
@@ -1997,16 +2084,17 @@ def _init_provider_only(
     proxy_url: str,
     manifest: dict,
     *,
-    force: bool,
+    force: bool, main_agent: bool = False, main_model: str = "gpt-4o",
 ) -> None:
     _write_router_agent_files(codex_home, manifest, force=force)
-    _write_provider_config(codex_home, proxy_url, force=force)
+    _write_provider_config(codex_home, proxy_url, force=force, main_agent=main_agent, main_model=main_model)
 
 
 def _write_router_agent_files(codex_home: Path, manifest: dict, *, force: bool) -> None:
     _write_agent_file(codex_home, manifest, "agents/subagent-router-explorer.toml", EXPLORER_AGENT, force=force)
     _write_agent_file(codex_home, manifest, "agents/subagent-router-worker.toml", WORKER_AGENT, force=force)
     _write_agent_file(codex_home, manifest, "agents/subagent-router-reviewer.toml", REVIEWER_AGENT, force=force)
+    _write_agent_file(codex_home, manifest, "agents/subagent-router-main.toml", MAIN_AGENT, force=force)
 
 
 def _write_agent_file(
@@ -2033,25 +2121,60 @@ def _write_provider_config(
     codex_home: Path,
     proxy_url: str,
     *,
-    force: bool,
+    force: bool, main_agent: bool = False, main_model: str = "gpt-4o",
 ) -> None:
     config_path = codex_home / "config.toml"
-    block = _provider_config_block(proxy_url)
 
     if not config_path.exists():
-        config_path.write_text(block + "\n", encoding="utf-8")
+        block = _provider_config_block(proxy_url)
+        updated = block
+        if main_agent:
+            updated = set_top_level_codex_model_defaults(
+                updated,
+                model_provider=PROVIDER_ID,
+                model=main_model,
+            )
+        config_path.write_text(updated.rstrip("\n") + "\n", encoding="utf-8")
         return
 
     existing = config_path.read_text(encoding="utf-8")
+    previous_provider, previous_model = router_backup_defaults(existing)
+    existing = remove_legacy_unmarked_router_main_defaults(existing)
+
+    if main_agent:
+        current_provider, current_model = top_level_codex_model_defaults(existing)
+        if current_provider and current_provider != PROVIDER_ID:
+            previous_provider, previous_model = current_provider, current_model
+
+    block = _provider_config_block(
+        proxy_url,
+        previous_model_provider=previous_provider if main_agent else None,
+        previous_model=previous_model if main_agent else None,
+    )
+
     if CONFIG_MARKER_BEGIN in existing and CONFIG_MARKER_END in existing:
-        config_path.write_text(
-            replace_marked_block(existing, block) + "\n", encoding="utf-8"
-        )
+        updated = replace_marked_block(existing, block)
     elif force:
-        config_path.write_text(existing.rstrip("\n") + "\n\n" + block + "\n", encoding="utf-8")
+        updated = existing.rstrip("\n") + "\n\n" + block
     else:
         # Append new block if markers not found.
-        config_path.write_text(existing.rstrip("\n") + "\n\n" + block + "\n", encoding="utf-8")
+        updated = existing.rstrip("\n") + "\n\n" + block
+
+    if main_agent:
+        updated = set_top_level_codex_model_defaults(
+            updated,
+            model_provider=PROVIDER_ID,
+            model=main_model,
+        )
+    else:
+        updated = clear_top_level_router_model_defaults(updated)
+        if previous_provider:
+            updated = set_top_level_codex_model_defaults(
+                updated,
+                model_provider=previous_provider,
+                model=previous_model or "",
+            )
+    config_path.write_text(updated.rstrip("\n") + "\n", encoding="utf-8")
 
 
 def cmd_install_service(args: argparse.Namespace) -> int:
@@ -2093,14 +2216,154 @@ def proxy_main(settings: Settings) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _provider_config_block(proxy_url: str) -> str:
-    return f'''{CONFIG_MARKER_BEGIN}
-[model_providers.{PROVIDER_ID}]
-name = "{PROVIDER_NAME}"
-base_url = "{proxy_url}"
-wire_api = "responses"
-requires_openai_auth = false
-{CONFIG_MARKER_END}'''
+def _provider_config_block(
+    proxy_url: str,
+    *,
+    main_agent: bool = False,
+    main_model: str = "gpt-4o",
+    previous_model_provider: str | None = None,
+    previous_model: str | None = None,
+) -> str:
+    top = CONFIG_MARKER_BEGIN + "\n"
+    if previous_model_provider:
+        top += "# previous_model_provider = \"" + previous_model_provider + "\"\n"
+    if previous_model:
+        top += "# previous_model = \"" + previous_model + "\"\n"
+    top += "[model_providers." + PROVIDER_ID + "]\n"
+    top += "name = \"" + PROVIDER_NAME + "\"\n"
+    top += "base_url = \"" + proxy_url + "\"\n"
+    top += "wire_api = \"responses\"\n"
+    top += "requires_openai_auth = false\n"
+    top += CONFIG_MARKER_END
+    return top
+
+
+def top_level_codex_model_defaults(text: str) -> tuple[str | None, str | None]:
+    model_provider: str | None = None
+    model: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            break
+        if stripped.startswith("model_provider ="):
+            model_provider = toml_string_value(stripped)
+        elif stripped.startswith("model ="):
+            model = toml_string_value(stripped)
+    return model_provider, model
+
+
+def router_backup_defaults(text: str) -> tuple[str | None, str | None]:
+    if CONFIG_MARKER_BEGIN not in text or CONFIG_MARKER_END not in text:
+        return None, None
+    block = text.split(CONFIG_MARKER_BEGIN, 1)[1].split(CONFIG_MARKER_END, 1)[0]
+    model_provider: str | None = None
+    model: str | None = None
+    for line in block.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# previous_model_provider ="):
+            model_provider = toml_string_value(stripped.removeprefix("# ").strip())
+        elif stripped.startswith("# previous_model ="):
+            model = toml_string_value(stripped.removeprefix("# ").strip())
+    return model_provider, model
+
+
+def toml_string_value(line: str) -> str | None:
+    if "=" not in line:
+        return None
+    value = line.split("=", 1)[1].strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return None
+
+
+def set_top_level_codex_model_defaults(text: str, *, model_provider: str, model: str) -> str:
+    lines = text.splitlines()
+    provider_line = f'model_provider = "{model_provider}"'
+    model_line = f'model = "{model}"'
+    provider_index: int | None = None
+    model_index: int | None = None
+    first_table_index = len(lines)
+
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            first_table_index = index
+            break
+        if stripped.startswith("model_provider ="):
+            provider_index = index
+        elif stripped.startswith("model ="):
+            model_index = index
+
+    if provider_index is None:
+        lines.insert(first_table_index, provider_line)
+        if model_index is not None and model_index >= first_table_index:
+            model_index += 1
+        first_table_index += 1
+    else:
+        lines[provider_index] = provider_line
+
+    if model_index is None:
+        insert_at = provider_index + 1 if provider_index is not None else first_table_index
+        lines.insert(insert_at, model_line)
+    else:
+        lines[model_index] = model_line
+
+    return "\n".join(lines)
+
+
+def clear_top_level_router_model_defaults(text: str) -> str:
+    lines = text.splitlines()
+    first_table_index = len(lines)
+    provider_index: int | None = None
+    model_index: int | None = None
+
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            first_table_index = index
+            break
+        if stripped == f'model_provider = "{PROVIDER_ID}"':
+            provider_index = index
+        elif stripped.startswith("model ="):
+            model_index = index
+
+    if provider_index is None:
+        return text
+
+    remove_indexes = {provider_index}
+    if model_index is not None and model_index < first_table_index:
+        remove_indexes.add(model_index)
+    return "\n".join(
+        line for index, line in enumerate(lines) if index not in remove_indexes
+    )
+
+
+def remove_legacy_unmarked_router_main_defaults(text: str) -> str:
+    lines = text.splitlines()
+    marker_index = next((i for i, line in enumerate(lines) if line == CONFIG_MARKER_BEGIN), None)
+    if marker_index is None:
+        return text
+
+    start = marker_index
+    while start > 0 and lines[start - 1].strip() == "":
+        start -= 1
+
+    remove_start = None
+    if (
+        start >= 2
+        and lines[start - 2].strip() == f'model_provider = "{PROVIDER_ID}"'
+        and lines[start - 1].strip().startswith('model = "')
+    ):
+        remove_start = start - 2
+    elif start >= 1 and lines[start - 1].strip() == f'model_provider = "{PROVIDER_ID}"':
+        remove_start = start - 1
+
+    if remove_start is None:
+        return text
+
+    del lines[remove_start:marker_index]
+    trailing = "\n" if text.endswith("\n") else ""
+    return "\n".join(lines) + trailing
 
 
 def _hash_content(content: str) -> str:
@@ -2215,24 +2478,28 @@ def replace_marked_block_with_markers(text: str, block: str, *, begin: str, end:
     return f"{before}{block}{after}"
 
 
-def inject_codex_overrides(command: Sequence[str], settings: Settings) -> list[str]:
+def inject_codex_overrides(command: Sequence[str], settings: Settings, *, main_agent: bool = False, main_model: str | None = None) -> list[str]:
     cmd = list(command)
-    overrides = codex_override_args(settings)
+    overrides = codex_override_args(settings, main_agent=main_agent, main_model=main_model)
     if Path(cmd[0]).name == "codex":
         return [cmd[0], *overrides, *cmd[1:]]
     return [*cmd, *overrides]
 
 
-def codex_override_args(settings: Settings) -> list[str]:
+def codex_override_args(settings: Settings, *, main_agent: bool = False, main_model: str | None = None) -> list[str]:
     provider = (
         "{ "
         f'name = "{PROVIDER_NAME}", '
         f'base_url = "http://{settings.host}:{settings.port}/v1", '
         'wire_api = "responses", '
-        "requires_openai_auth = false "
+        'requires_openai_auth = false '
         "}"
     )
-    return ["-c", f"model_providers.{PROVIDER_ID}={provider}"]
+    args = ["-c", f"model_providers.{PROVIDER_ID}={provider}"]
+    if main_agent:
+        model = main_model or settings.main_agent_model or "gpt-4o"
+        args.extend(["-c", f"model_provider={PROVIDER_ID}", "-c", f"model={model}"])
+    return args
 
 
 def command_after_separator(items: Sequence[str]) -> list[str]:

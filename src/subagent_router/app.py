@@ -30,7 +30,7 @@ from .normalization import (
     redact,
 )
 from .activation import normalize_profile
-from .providers import Provider, ProviderConfig, ProviderResponse
+from .providers import Provider, ProviderConfig, ProviderResponse, StreamChunk
 from .providers.deepseek import DeepSeekProvider, MockDeepSeekProvider
 from .providers.ollama import OllamaProvider
 from .providers.openai_compat import OpenAICompatibleProvider
@@ -1381,6 +1381,7 @@ async def get_config() -> dict[str, Any]:
         "provider_pricing": provider_pricing,
         "providers": {name: {"model": p.model, "explorer_model": p.explorer_model, "worker_model": p.worker_model, "reviewer_model": p.reviewer_model, "enabled": p.enabled} for name, p in SETTINGS.providers.items()},
         "routing_policies": SETTINGS.routing_policies,
+        "main_agent_model": SETTINGS.main_agent_model,
     }
 
 
@@ -1426,6 +1427,9 @@ async def patch_config(request: Request) -> JSONResponse:
         if key in data:
             updates[key] = data[key]
 
+    if "main_agent_model" in data:
+        val = data["main_agent_model"]
+        updates["main_agent_model"] = str(val) if val else None
     if "provider_models" in data:
         for pname, model in data["provider_models"].items():
             if pname in new_providers:
@@ -2024,6 +2028,362 @@ async def stream_response_events(response: dict[str, Any]) -> AsyncIterator[byte
         yield sse("response.output_item.done", {"type": "response.output_item.done", "item": item})
     yield sse("response.completed", {"type": "response.completed", "response": response})
     await asyncio.sleep(0)
+
+
+async def stream_upstream_response(
+    request: Request,
+    trace_id: str,
+    payload: dict[str, Any],
+    normalized: NormalizedRequest,
+    route: RouteSelection,
+) -> AsyncIterator[bytes]:
+    """Stream from upstream provider, emit incremental SSE events, handle cancellation."""
+    response_id = f"resp_{uuid.uuid4().hex}"
+    candidates = [route.provider, *route.fallback_providers]
+
+    # Emit response.created immediately
+    yield sse("response.created", {"type": "response.created", "response": {"id": response_id}})
+
+    accumulated_choices: list[dict[str, Any]] = [{"message": {"role": "assistant", "content": "", "tool_calls": []}}]
+    accumulated_usage: dict[str, Any] = {}
+    accumulated_model = normalized.model
+    first_chunk_received = False
+    content_item_id = f"ti_{uuid.uuid4().hex}"
+    has_content = False
+    tool_call_items: dict[str, dict[str, Any]] = {}
+    started = time.monotonic()
+    active_provider_name = route.provider
+    active_provider_kind = "cloud"
+
+    for provider_name in candidates:
+        config = SETTINGS.providers.get(provider_name)
+        if config is None or not config.enabled:
+            route.attempts.append({"provider": provider_name, "status": "skipped", "error": "not configured or disabled"})
+            continue
+        if SETTINGS.allowed_providers and provider_name not in SETTINGS.allowed_providers:
+            route.attempts.append({"provider": provider_name, "status": "blocked", "error": "not in allowlist"})
+            yield sse("response.error", {"type": "response.error", "response": {"id": response_id}, "error": {"message": f"provider {provider_name!r} is not in the configured allowlist"}})
+            return
+        if provider_name in SETTINGS.denied_providers:
+            route.attempts.append({"provider": provider_name, "status": "blocked", "error": "denylisted"})
+            yield sse("response.error", {"type": "response.error", "response": {"id": response_id}, "error": {"message": f"provider {provider_name!r} is denied by configuration"}})
+            return
+        if route.model_source == "manual":
+            selected_model = route.model or role_model_for_request(config, normalized) or default_model_for_request(config, normalized)
+        else:
+            selected_model = role_model_for_request(config, normalized) or route.model or default_model_for_request(config, normalized)
+
+        try:
+            provider = build_provider(config)
+            if budget_hard_stop_for_request(normalized, config, selected_model):
+                route.attempts.append({"provider": provider_name, "model": selected_model, "status": "budget_exceeded"})
+                yield sse("response.error", {"type": "response.error", "response": {"id": response_id}, "error": {"message": "budget exceeded before provider request"}})
+                return
+            active_provider_name = provider_name
+            active_provider_kind = config.kind
+            if hasattr(provider, "stream_chat"):
+                stream_gen = provider.stream_chat(normalized, model=selected_model)
+            else:
+                # Fallback: non-streaming provider -> yield single chunk
+                result = await provider.chat(normalized, model=selected_model)
+                resp = result.chat_response
+                choice = (resp.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                from subagent_router.providers import StreamChunk
+                stream_gen = _single_chunk_gen(
+                    StreamChunk(
+                        delta_content=msg.get("content"),
+                        finish_reason="stop",
+                        usage=resp.get("usage"),
+                        model=selected_model,
+                    )
+                )
+
+            try:
+                async for chunk in stream_gen:
+                    # Check for client disconnection
+                    if await request.is_disconnected():
+                        trace_line(trace_id, "client_disconnected cancelling upstream stream")
+                        await stream_gen.aclose()
+                        yield sse("response.cancelled", {"type": "response.cancelled", "response": {"id": response_id}})
+                        return
+    
+                    if not first_chunk_received:
+                        first_chunk_received = True
+    
+                    # Accumulate content
+                    if chunk.delta_content:
+                        if not has_content:
+                            # Emit output_item.added for message
+                            content_item = {"type": "message", "id": content_item_id, "role": "assistant", "content": [{"type": "output_text", "text": ""}]}
+                            yield sse("response.output_item.added", {"type": "response.output_item.added", "item": content_item, "response_id": response_id})
+                            has_content = True
+                        accumulated_choices[0]["message"]["content"] = (accumulated_choices[0]["message"].get("content") or "") + chunk.delta_content
+                        yield sse("response.output_text.delta", {
+                            "type": "response.output_text.delta",
+                            "item_id": content_item_id,
+                            "content_index": 0,
+                            "delta": chunk.delta_content,
+                        })
+    
+                    # Accumulate tool calls
+                    if chunk.delta_tool_calls:
+                        for tc in chunk.delta_tool_calls:
+                            idx = tc.get("index", 0)
+                            fn = tc.get("function") or {}
+                            existing_tcs = accumulated_choices[0]["message"].setdefault("tool_calls", [])
+                            # Find or create slot for this index
+                            while len(existing_tcs) <= idx:
+                                existing_tcs.append({"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                            slot = existing_tcs[idx]
+                            if tc.get("id"):
+                                slot["id"] = tc["id"]
+                            if fn.get("name"):
+                                slot["function"]["name"] = fn["name"]
+                            if fn.get("arguments"):
+                                slot["function"]["arguments"] = (slot["function"].get("arguments") or "") + fn["arguments"]
+    
+                            call_key = str(idx)
+                            if call_key not in tool_call_items:
+                                # Emit output_item.added for tool call
+                                tc_item_id = f"fc_{idx}_{uuid.uuid4().hex}"
+                                tool_call_items[call_key] = {
+                                    "type": "function_call",
+                                    "id": tc_item_id,
+                                    "name": "",
+                                    "arguments": "",
+                                    "call_id": slot["id"],
+                                    "response_id": response_id,
+                                }
+                                # Map name if available
+                                display_name = fn.get("name") or ""
+                                tc_item = {
+                                    "type": "function_call",
+                                    "id": tc_item_id,
+                                    "name": display_name,
+                                    "arguments": "",
+                                    "call_id": slot["id"],
+                                }
+                                yield sse("response.output_item.added", {"type": "response.output_item.added", "item": tc_item, "response_id": response_id})
+    
+                            if fn.get("arguments"):
+                                tc_item_data = tool_call_items[call_key]
+                                tc_item_data["arguments"] = (tc_item_data.get("arguments") or "") + fn["arguments"]
+                                tc_item_id = tc_item_data["id"]
+                                # Map tool name
+                                arg_name = tc_item_data.get("name") or ""
+                                yield sse("response.function_call_arguments.delta", {
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": tc_item_id,
+                                    "call_id": slot["id"],
+                                    "name": arg_name,
+                                    "delta": fn["arguments"],
+                                })
+                            if fn.get("name"):
+                                tool_call_items[call_key]["name"] = fn["name"]
+    
+                    # Track usage from last chunk
+                    if chunk.usage:
+                        accumulated_usage = chunk.usage
+                    if chunk.model:
+                        accumulated_model = chunk.model
+    
+                    # If finish reason present, emit done events
+                    if chunk.finish_reason is not None:
+                        # Emit output_text.done for content
+                        if has_content:
+                            yield sse("response.output_text.done", {
+                                "type": "response.output_text.done",
+                                "item_id": content_item_id,
+                                "content_index": 0,
+                                "text": accumulated_choices[0]["message"].get("content") or "",
+                            })
+    
+                        # Emit function_call_arguments.done for tool calls
+                        for call_key, tc_item_data in tool_call_items.items():
+                            yield sse("response.function_call_arguments.done", {
+                                "type": "response.function_call_arguments.done",
+                                "item_id": tc_item_data["id"],
+                                "call_id": tc_item_data["call_id"],
+                                "name": tc_item_data["name"],
+                                "arguments": tc_item_data.get("arguments") or "",
+                            })
+                        break
+            except (GeneratorExit, asyncio.CancelledError):
+                await stream_gen.aclose()
+                raise
+
+            if first_chunk_received:
+                break
+        except ProviderConfigurationError as exc:
+            route.attempts.append({
+                "provider": provider_name,
+                "model": selected_model,
+                "status": "error",
+                "error": preview_text(str(exc), 160),
+                "error_category": "configuration",
+            })
+            update_provider_health(provider_name, success=False)
+            yield sse("response.error", {"type": "response.error", "response": {"id": response_id}, "error": {"message": str(exc)}})
+            return
+        except Exception as exc:
+            trace_line(trace_id, f"stream_error provider={provider_name} error={preview_text(str(exc))}")
+            route.attempts.append({
+                "provider": provider_name,
+                "model": selected_model,
+                "status": "error",
+                "error": preview_text(str(exc), 160),
+                "error_category": error_category(error_message=str(exc)),
+            })
+            update_provider_health(provider_name, success=False)
+            if provider_name == candidates[-1]:
+                yield sse("response.error", {"type": "response.error", "response": {"id": response_id}, "error": {"message": str(exc)}})
+                return
+            continue
+
+    # Build final accumulated response for audit/logging
+    if not first_chunk_received:
+        yield sse("response.error", {"type": "response.error", "response": {"id": response_id}, "error": {"message": "no provider response"}})
+        return
+
+    accumulated_chat_response = {
+        "choices": accumulated_choices,
+        "usage": accumulated_usage,
+        "model": accumulated_model,
+    }
+    accumulated_provider_response = ProviderResponse(
+        provider=active_provider_name,
+        model=accumulated_model,
+        provider_kind=active_provider_kind,
+        chat_response=accumulated_chat_response,
+        latency_ms=int((time.monotonic() - started) * 1000),
+        estimated_usage=not bool(accumulated_usage),
+    )
+    route.attempts.append({
+        "provider": active_provider_name,
+        "model": accumulated_model,
+        "status": "ok",
+        "latency_ms": accumulated_provider_response.latency_ms,
+        "error_category": None,
+    })
+    update_provider_health(active_provider_name, success=True, latency_ms=accumulated_provider_response.latency_ms)
+
+    # Build the responses-object for audit
+    try:
+        response = responses_object(payload, normalized, accumulated_chat_response, provider_result=accumulated_provider_response, route=route)
+        original_response_id = response.get("id")
+        if original_response_id != response_id:
+            if isinstance(original_response_id, str) and original_response_id in RESPONSE_STATES:
+                RESPONSE_STATES[response_id] = RESPONSE_STATES.pop(original_response_id)
+            response["id"] = response_id
+    except Exception:
+        # If response building fails (e.g. incomplete), still emit completion
+        response = {
+            "id": response_id,
+            "object": "response",
+            "created_at": int(time.time()),
+            "model": payload.get("model") or normalized.requested_model,
+            "output": [],
+            "usage": normalize_usage(accumulated_usage),
+            "end_turn": True,
+        }
+
+    usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+    estimated_cost = estimate_cost_usd(usage, SETTINGS.providers.get(active_provider_name), accumulated_model)
+
+    record_activity(
+        "response",
+        trace_id=trace_id,
+        model=normalized.requested_model,
+        provider=active_provider_name,
+        provider_kind=accumulated_provider_response.provider_kind,
+        latency_ms=accumulated_provider_response.latency_ms,
+        cost_usd=estimated_cost,
+        total_tokens=int(usage.get("total_tokens") or 0),
+        output_kind=response_output_kind(response),
+        end_turn=response.get("end_turn"),
+    )
+    trace_response(trace_id, response)
+
+    write_usage_record({
+        "timestamp": int(time.time()),
+        "trace_id": trace_id,
+        "provider": active_provider_name,
+        "provider_kind": accumulated_provider_response.provider_kind,
+        "model": accumulated_model,
+        "requested_model": normalized.requested_model,
+        "agent_type": agent_type_for_model(normalized.requested_model) or agent_type_for_model(normalized.model),
+        "routing_policy": route.policy,
+        "selection_reason": route.reason,
+        "usage": accumulated_usage,
+        "estimated_usage": accumulated_provider_response.estimated_usage,
+        "estimated_cost_usd": estimated_cost,
+        "latency_ms": accumulated_provider_response.latency_ms,
+        "fallback_chain": route.attempts or [{"provider": active_provider_name, "model": accumulated_model, "status": "ok", "latency_ms": accumulated_provider_response.latency_ms}],
+    })
+    write_audit_record({
+        "timestamp": int(time.time()),
+        "trace_id": trace_id,
+        "status": "ok",
+        "provider": active_provider_name,
+        "provider_kind": accumulated_provider_response.provider_kind,
+        "model": accumulated_model,
+        "requested_model": normalized.requested_model,
+        "agent_type": agent_type_for_model(normalized.requested_model) or agent_type_for_model(normalized.model),
+        "routing_policy": route.policy,
+        "selection_reason": route.reason,
+        "latency_ms": accumulated_provider_response.latency_ms,
+        "total_tokens": usage.get("total_tokens", 0),
+        "usage": accumulated_usage,
+        "estimated_cost_usd": estimated_cost,
+        "fallback_chain": route.attempts or [{"provider": active_provider_name, "model": accumulated_model, "status": "ok", "latency_ms": accumulated_provider_response.latency_ms}],
+    })
+    record_session_response(trace_id, normalized, response)
+
+    yield sse("response.completed", {"type": "response.completed", "response": response})
+    await asyncio.sleep(0)
+
+
+async def _single_chunk_gen(chunk: StreamChunk):
+    """Helper: yield a single stream chunk (for non-streaming provider fallback)."""
+    yield chunk
+
+
+async def accumulate_chunks_to_response(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Accumulate streaming chunks into a complete chat completion response."""
+    if not chunks:
+        return {"choices": [{"message": {"role": "assistant", "content": ""}}], "usage": {}}
+    message: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": []}
+    usage: dict[str, Any] = {}
+    model = ""
+    for chunk in chunks:
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        if delta.get("content"):
+            message["content"] = (message.get("content") or "") + delta["content"]
+        for tc in delta.get("tool_calls") or []:
+            idx = tc.get("index", 0)
+            fn = tc.get("function") or {}
+            existing_tcs = message.setdefault("tool_calls", [])
+            while len(existing_tcs) <= idx:
+                existing_tcs.append({"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+            slot = existing_tcs[idx]
+            if tc.get("id"):
+                slot["id"] = tc["id"]
+            if fn.get("name"):
+                slot["function"]["name"] = fn["name"]
+            if fn.get("arguments"):
+                slot["function"]["arguments"] = (slot["function"].get("arguments") or "") + fn["arguments"]
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        if chunk.get("model"):
+            model = chunk["model"]
+    # Remove empty tool_calls
+    if not message.get("tool_calls"):
+        message.pop("tool_calls", None)
+    return {"choices": [{"message": message}], "usage": usage, "model": model}
 
 
 def sse(event: str, data: dict[str, Any]) -> bytes:

@@ -53,10 +53,26 @@ class ProviderResponse:
     estimated_usage: bool = False
 
 
+@dataclass(frozen=True)
+class StreamChunk:
+    """A single streaming chunk from an upstream provider."""
+    delta_content: str | None = None
+    delta_tool_calls: list[dict[str, Any]] | None = None
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+    model: str | None = None
+
+
 class Provider(Protocol):
     config: ProviderConfig
 
     async def chat(self, normalized: NormalizedRequest, *, model: str | None = None) -> ProviderResponse:
+        ...
+
+    async def stream_chat(self, normalized: NormalizedRequest, *, model: str | None = None):
+        """Stream chunks from the upstream provider. Yields StreamChunk."""
+        if False:
+            yield
         ...
 
 

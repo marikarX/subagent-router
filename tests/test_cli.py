@@ -65,8 +65,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result, 0)
 
     def test_doctor_fails_without_mock_or_api_key(self):
-        with tempfile.TemporaryDirectory() as state_dir:
-            with patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"HOME": home}, clear=True):
                 result = cli.main(["doctor", "--state-dir", state_dir])
 
         self.assertEqual(result, 1)
@@ -197,6 +197,7 @@ class CliTests(unittest.TestCase):
             self.assertIn('model = "subagent-router-worker"', worker)
             self.assertIn("FILES_CHANGED:", worker)
             self.assertIn("NEEDS_PARENT_ACTION: yes|no", worker)
+            self.assertIn("Do not ask the user or parent agent for permission to apply a patch", worker)
             self.assertIn('model = "subagent-router-reviewer"', reviewer)
             self.assertIn("NO_FINDINGS: true|false", reviewer)
 
@@ -1200,6 +1201,283 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proxy_env.get("DEEPSEEK_API_KEY"), "sk-test")
         self.assertEqual(proxy_env.get("EXTRA_SECRET"), "hidden")
 
+
+
+class MainAgentTests(unittest.TestCase):
+    """Tests for first-class main-agent provider/model support."""
+
+    def test_init_provider_only_without_main_agent_has_no_top_level_entries(self):
+        with tempfile.TemporaryDirectory() as codex_home:
+            result = cli.main(["init", "--codex-home", codex_home, "--mode", "provider-only"])
+            self.assertEqual(result, 0)
+            config = (Path(codex_home) / "config.toml").read_text()
+            top_level = [l for l in config.split("\n") if l.strip().startswith("model_provider =") or l.strip().startswith("model =")]
+            self.assertEqual(len(top_level), 0, f"unexpected top-level entries: {top_level}")
+
+    def test_init_provider_only_with_main_agent_writes_top_level_defaults(self):
+        with tempfile.TemporaryDirectory() as codex_home:
+            result = cli.main(["init", "--codex-home", codex_home, "--mode", "provider-only", "--main-agent"])
+            self.assertEqual(result, 0)
+            text = (Path(codex_home) / "config.toml").read_text()
+            self.assertIn("model_provider = \"subagent_router\"", text)
+            self.assertIn("model = \"gpt-4o\"", text)
+
+    def test_init_provider_only_with_main_model_overrides_default(self):
+        with tempfile.TemporaryDirectory() as codex_home:
+            result = cli.main(["init", "--codex-home", codex_home, "--mode", "provider-only", "--main-agent", "--main-model", "gpt-4o-mini"])
+            self.assertEqual(result, 0)
+            text = (Path(codex_home) / "config.toml").read_text()
+            self.assertIn("model = \"gpt-4o-mini\"", text)
+            self.assertNotIn("model = \"gpt-4o\"", text)
+
+    def test_init_creates_main_agent_toml_file(self):
+        with tempfile.TemporaryDirectory() as codex_home:
+            result = cli.main(["init", "--codex-home", codex_home])
+            self.assertEqual(result, 0)
+            main_path = Path(codex_home) / "agents" / "subagent-router-main.toml"
+            self.assertTrue(main_path.exists())
+            content = main_path.read_text()
+            self.assertIn("model_provider = \"subagent_router\"", content)
+            self.assertIn("model = \"gpt-4o\"", content)
+
+    def test_init_default_mode_with_main_agent_writes_config_toml(self):
+        with tempfile.TemporaryDirectory() as codex_home:
+            result = cli.main(["init", "--codex-home", codex_home, "--proxy-url", "http://127.0.0.1:9999/v1", "--main-agent"])
+            self.assertEqual(result, 0)
+            content = (Path(codex_home) / "config.toml").read_text()
+            self.assertIn("model_provider = \"subagent_router\"", content)
+            self.assertIn("model = \"gpt-4o\"", content)
+            self.assertIn("base_url = \"http://127.0.0.1:9999/v1\"", content)
+
+    def test_init_marked_block_replacement_preserves_top_level_entries(self):
+        with tempfile.TemporaryDirectory() as codex_home:
+            root = Path(codex_home)
+            config_path = root / "config.toml"
+            config_path.write_text(
+                "# User header\n"
+                "# >>> subagent-router >>>\n"
+                "[model_providers.subagent_router]\n"
+                "name = \"Old\"\n"
+                "base_url = \"http://old:9999/v1\"\n"
+                "wire_api = \"responses\"\n"
+                "requires_openai_auth = false\n"
+                "# <<< subagent-router <<<\n"
+                "# User footer\n"
+            )
+            result = cli.main(["init", "--codex-home", codex_home, "--proxy-url", "http://127.0.0.1:9999/v1", "--main-agent"])
+            self.assertEqual(result, 0)
+            content = config_path.read_text()
+            self.assertIn("# User header", content)
+            self.assertIn("# User footer", content)
+            self.assertIn("model_provider = \"subagent_router\"", content)
+            self.assertNotIn("base_url = \"http://old:9999/v1\"", content)
+
+    def test_codex_override_args_with_main_agent_injects_model_override(self):
+        from subagent_router.settings import Settings
+        settings = Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": "/tmp/test-state"})
+        args = cli.codex_override_args(settings, main_agent=True, main_model="gpt-4o-mini")
+        has_provider = any(
+            args[i] == "model_provider=subagent_router"
+            for i in range(len(args))
+            if args[i - 1] == "-c"
+        )
+        has_model = any(
+            args[i] == "model=gpt-4o-mini"
+            for i in range(len(args))
+            if args[i - 1] == "-c"
+        )
+        self.assertTrue(has_provider, f"missing model_provider in {args}")
+        self.assertTrue(has_model, f"missing model in {args}")
+
+    def test_codex_override_args_without_main_agent_no_model_override(self):
+        from subagent_router.settings import Settings
+        settings = Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": "/tmp/test-state"})
+        args = cli.codex_override_args(settings)
+        provider_flags = [
+            args[i] for i in range(1, len(args))
+            if args[i - 1] == "-c" and "model_provider" in args[i] and "model_providers" not in args[i]
+        ]
+        model_flags = [
+            args[i] for i in range(1, len(args))
+            if args[i - 1] == "-c" and args[i].startswith("model=")
+        ]
+        self.assertEqual(len(provider_flags), 0, f"unexpected model_provider: {provider_flags}")
+        self.assertEqual(len(model_flags), 0, f"unexpected model: {model_flags}")
+
+
+class MainAgentPersistenceTests(unittest.TestCase):
+    """Tests for runtime-config persistence and PATCH null handling."""
+
+    def test_provider_config_block_emits_valid_toml(self):
+        """wire_api value must be TOML-quoted (Issue 1)."""
+        block = cli._provider_config_block("http://127.0.0.1:9999/v1")
+        import tomllib
+        parsed = tomllib.loads(block)
+        self.assertEqual(
+            parsed["model_providers"]["subagent_router"]["wire_api"],
+            "responses",
+        )
+
+    def test_provider_config_block_with_main_agent_valid_toml(self):
+        block = cli._provider_config_block("http://127.0.0.1:9999/v1", main_agent=True, main_model="gpt-4o-mini")
+        import tomllib
+        parsed = tomllib.loads(block)
+        self.assertIsNone(parsed.get("model_provider"))
+        self.assertIsNone(parsed.get("model"))
+        self.assertEqual(
+            parsed["model_providers"]["subagent_router"]["wire_api"],
+            "responses",
+        )
+
+    def test_patch_config_handles_null_main_agent_model(self):
+        """Calling patch_config with main_agent_model=None must not produce string 'None' (Issue 3)."""
+        from subagent_router.app import patch_config
+        import json
+        from unittest.mock import Mock, AsyncMock
+
+        import subagent_router.app as proxy_app
+        orig = proxy_app.SETTINGS
+        try:
+            # Set a temp state dir so save_runtime_config works
+            import tempfile
+            td = tempfile.mkdtemp()
+            proxy_app.SETTINGS = proxy_app.Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": td})
+            proxy_app.SETTINGS.main_agent_model = "gpt-4o"
+
+            mock_request = Mock(spec=object)
+            mock_request.json = AsyncMock(return_value={"main_agent_model": None})
+
+            import asyncio
+            loop = asyncio.new_event_loop()
+            try:
+                resp = loop.run_until_complete(patch_config(mock_request))
+                data = json.loads(resp.body.decode())
+                self.assertEqual(data["status"], "updated")
+                self.assertIsNone(data["config"]["main_agent_model"])
+            finally:
+                loop.close()
+        finally:
+            proxy_app.SETTINGS = orig
+
+    def test_patch_config_preserves_main_agent_model_value(self):
+        from subagent_router.app import patch_config
+        from unittest.mock import Mock, AsyncMock
+        import json, asyncio, tempfile
+
+        import subagent_router.app as proxy_app
+        orig = proxy_app.SETTINGS
+        try:
+            td = tempfile.mkdtemp()
+            proxy_app.SETTINGS = proxy_app.Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": td})
+            proxy_app.SETTINGS.main_agent_model = None
+
+            mock_request = Mock(spec=object)
+            mock_request.json = AsyncMock(return_value={"main_agent_model": "gpt-4o-turbo"})
+
+            loop = asyncio.new_event_loop()
+            try:
+                resp = loop.run_until_complete(patch_config(mock_request))
+                data = json.loads(resp.body.decode())
+                self.assertEqual(data["status"], "updated")
+                self.assertEqual(data["config"]["main_agent_model"], "gpt-4o-turbo")
+            finally:
+                loop.close()
+        finally:
+            proxy_app.SETTINGS = orig
+
+    def test_patch_config_empty_string_main_agent_model_clears_to_none(self):
+        from subagent_router.app import patch_config
+        from unittest.mock import Mock, AsyncMock
+        import json, asyncio, tempfile
+
+        import subagent_router.app as proxy_app
+        orig = proxy_app.SETTINGS
+        try:
+            td = tempfile.mkdtemp()
+            proxy_app.SETTINGS = proxy_app.Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": td})
+            proxy_app.SETTINGS.main_agent_model = "gpt-4o"
+
+            mock_request = Mock(spec=object)
+            mock_request.json = AsyncMock(return_value={"main_agent_model": ""})
+
+            loop = asyncio.new_event_loop()
+            try:
+                resp = loop.run_until_complete(patch_config(mock_request))
+                data = json.loads(resp.body.decode())
+                self.assertEqual(data["status"], "updated")
+                self.assertIsNone(data["config"]["main_agent_model"])
+            finally:
+                loop.close()
+        finally:
+            proxy_app.SETTINGS = orig
+
+    def test_codex_override_args_uses_settings_main_agent_model(self):
+        from subagent_router.settings import Settings
+        settings = Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": "/tmp/test-state-ov"})
+        settings.main_agent_model = "my-custom-model"
+        args = cli.codex_override_args(settings, main_agent=True)
+        has_model = any(
+            args[i] == "model=my-custom-model"
+            for i in range(len(args))
+            if args[i - 1] == "-c"
+        )
+        self.assertTrue(has_model, f"missing model=my-custom-model in {args}")
+
+    def test_codex_override_args_without_main_agent_ignores_settings_model(self):
+        from subagent_router.settings import Settings
+        settings = Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": "/tmp/test-state-ov2"})
+        settings.main_agent_model = "should-not-appear"
+        args = cli.codex_override_args(settings)
+        model_flags = [
+            args[i] for i in range(1, len(args))
+            if args[i - 1] == "-c" and args[i].startswith("model=")
+        ]
+        self.assertEqual(len(model_flags), 0, f"unexpected model flags: {model_flags}")
+
+    def test_save_runtime_config_preserves_main_agent_model(self):
+        from subagent_router.settings import Settings
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+            # Create minimal settings
+            settings = Settings.from_env(env={
+                "SUBAGENT_ROUTER_STATE_DIR": str(state_dir),
+            })
+            # Force set main_agent_model via direct attribute
+            settings.main_agent_model = "gpt-4o-turbo"
+            settings.save_runtime_config()
+            rc_path = state_dir / "runtime_config.json"
+            self.assertTrue(rc_path.exists())
+            rc_data = json.loads(rc_path.read_text())
+            self.assertEqual(rc_data.get("main_agent_model"), "gpt-4o-turbo")
+
+    def test_runtime_config_reload_restores_main_agent_model(self):
+        from subagent_router.settings import Settings
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+            # Write runtime config with main_agent_model
+            rc_path = state_dir / "runtime_config.json"
+            rc_path.write_text(json.dumps({"main_agent_model": "my-restored-model"}))
+            settings = Settings.from_env(env={
+                "SUBAGENT_ROUTER_STATE_DIR": str(state_dir),
+            })
+            self.assertEqual(settings.main_agent_model, "my-restored-model")
+
+    def test_runtime_config_reload_without_main_agent_model_defaults_none(self):
+        from subagent_router.settings import Settings
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+            rc_path = state_dir / "runtime_config.json"
+            rc_path.write_text(json.dumps({"provider": "deepseek"}))
+            settings = Settings.from_env(env={
+                "SUBAGENT_ROUTER_STATE_DIR": str(state_dir),
+            })
+            self.assertIsNone(settings.main_agent_model)
 
 if __name__ == "__main__":
     unittest.main()

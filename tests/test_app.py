@@ -24,7 +24,13 @@ class AppTests(unittest.TestCase):
         mock_state_dir = Path(self.tempdir.name) / "state"
         mock_state_dir.mkdir()
         
-        proxy_app.SETTINGS = proxy_app.Settings.from_env(env={"SUBAGENT_ROUTER_STATE_DIR": str(mock_state_dir)})
+        proxy_app.SETTINGS = proxy_app.Settings.from_env(
+            env={
+                "HOME": self.tempdir.name,
+                "SUBAGENT_ROUTER_STATE_DIR": str(mock_state_dir),
+                "SUBAGENT_ROUTER_CONFIG": str(mock_state_dir / "missing-config.toml"),
+            }
+        )
         proxy_app.SETTINGS.mock_deepseek = True
         proxy_app.SETTINGS.trace_enabled = False
         proxy_app.SETTINGS.log_dir = Path(self.tempdir.name)
@@ -1084,6 +1090,21 @@ class AppTests(unittest.TestCase):
         self.assertIn("event: response.completed", body)
         self.assertIn("event: response.output_item.done", body)
 
+    def test_stream_request_uses_completed_response_event_path(self):
+        from fastapi.testclient import TestClient
+
+        response = TestClient(proxy_app.app).post(
+            "/v1/responses",
+            json={"model": "deepseek-chat", "stream": True, "input": "hello", "tools": []},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.text
+        self.assertIn("event: response.created", body)
+        self.assertIn("event: response.output_item.done", body)
+        self.assertIn("event: response.completed", body)
+        self.assertNotIn("event: response.output_text.delta", body)
+
     def test_tool_call_response_preserves_call_id(self):
         payload = {
             "model": "deepseek-chat",
@@ -2040,6 +2061,117 @@ class AppTests(unittest.TestCase):
         self.assertFalse(proxy_app.is_subagent_model("deepseek-v4-pro"))
         self.assertFalse(proxy_app.is_subagent_model("deepseek-chat"))
         self.assertFalse(proxy_app.is_subagent_model("gpt-4o"))
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# ---------- Stream chunk accumulation tests ----------
+
+class StreamChunkAccumulationTests(unittest.TestCase):
+    def test_accumulate_content_chunks(self):
+        from subagent_router.providers import StreamChunk
+        chunks = [
+            {"choices": [{"delta": {"content": "Hello"}}], "model": "m1"},
+            {"choices": [{"delta": {"content": " world"}}], "model": "m1"},
+            {"choices": [{"delta": {}}], "usage": {"total_tokens": 3}},
+        ]
+        loop = asyncio.new_event_loop()
+        try:
+            result = loop.run_until_complete(proxy_app.accumulate_chunks_to_response(chunks))
+        finally:
+            loop.close()
+        self.assertEqual(result["choices"][0]["message"]["content"], "Hello world")
+        self.assertEqual(result["usage"]["total_tokens"], 3)
+
+    def test_accumulate_tool_call_chunks(self):
+        chunks = [
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "exec_command", "arguments": "{\"cmd"}}]}}], "model": "m1"},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\": \"echo hi\"}"}}]}}]},
+            {"choices": [{"delta": {}}], "usage": {"total_tokens": 5}},
+        ]
+        loop = asyncio.new_event_loop()
+        try:
+            result = loop.run_until_complete(proxy_app.accumulate_chunks_to_response(chunks))
+        finally:
+            loop.close()
+        msg = result["choices"][0]["message"]
+        self.assertEqual(len(msg["tool_calls"]), 1)
+        self.assertEqual(msg["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(msg["tool_calls"][0]["function"]["name"], "exec_command")
+        self.assertEqual(msg["tool_calls"][0]["function"]["arguments"], '{"cmd": "echo hi"}')
+
+    def test_accumulate_empty_chunks(self):
+        loop = asyncio.new_event_loop()
+        try:
+            result = loop.run_until_complete(proxy_app.accumulate_chunks_to_response([]))
+        finally:
+            loop.close()
+        self.assertEqual(result["choices"][0]["message"]["content"], "")
+
+    def test_single_chunk_gen_yields_one(self):
+        from subagent_router.providers import StreamChunk
+        chunk = StreamChunk(delta_content="test", finish_reason="stop")
+        loop = asyncio.new_event_loop()
+        try:
+            collected = []
+            async def collect():
+                async for c in proxy_app._single_chunk_gen(chunk):
+                    collected.append(c)
+            loop.run_until_complete(collect())
+        finally:
+            loop.close()
+        self.assertEqual(len(collected), 1)
+        self.assertEqual(collected[0].delta_content, "test")
+        self.assertEqual(collected[0].finish_reason, "stop")
+
+
+class StreamSseEventTests(unittest.TestCase):
+    def test_sse_format(self):
+        data = {"type": "test", "key": "value"}
+        result = proxy_app.sse("test.event", data)
+        self.assertIn(b"event: test.event", result)
+        self.assertIn(b"data: {", result)
+        self.assertIn(b"test", result)
+
+    def test_stream_response_events_emits_three_events(self):
+        response = {
+            "id": "resp_test",
+            "output": [
+                {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "hello"}]},
+                {"type": "function_call", "id": "fc_1", "name": "exec_command", "arguments": "{}", "call_id": "call_1"},
+            ],
+        }
+        loop = asyncio.new_event_loop()
+        try:
+            events = []
+            async def collect():
+                async for event in proxy_app.stream_response_events(response):
+                    events.append(event)
+            loop.run_until_complete(collect())
+        finally:
+            loop.close()
+        self.assertEqual(len(events), 4)
+        self.assertIn(b"response.created", events[0])
+        self.assertIn(b"response.output_item.done", events[1])
+        self.assertIn(b"response.output_item.done", events[2])
+        self.assertIn(b"response.completed", events[3])
+
+    def test_stream_response_events_empty_output(self):
+        response = {"id": "resp_empty", "output": []}
+        loop = asyncio.new_event_loop()
+        try:
+            events = []
+            async def collect():
+                async for event in proxy_app.stream_response_events(response):
+                    events.append(event)
+            loop.run_until_complete(collect())
+        finally:
+            loop.close()
+        self.assertEqual(len(events), 2)  # created + completed
+        self.assertIn(b"response.created", events[0])
+        self.assertIn(b"response.completed", events[1])
+
 
 if __name__ == "__main__":
     unittest.main()

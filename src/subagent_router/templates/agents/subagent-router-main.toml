@@ -1,0 +1,5 @@
+name = "subagent_router"
+description = "Main Codex agent routed through Subagent Router with OpenAI-compatible default."
+model = "gpt-4o"
+model_provider = "subagent_router"
+sandbox_mode = "workspace-write"

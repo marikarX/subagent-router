@@ -13,6 +13,8 @@ Do not handle secrets, credentials, production data, destructive migrations, irr
 
 Before editing, state the files or modules you will own. Do not revert edits made by others.
 
+Do not ask the user or parent agent for permission to apply a patch, run a bounded test, or continue a scoped implementation that was already delegated. If you are blocked or need a decision, stop with NEEDS_PARENT_ACTION: yes and describe the exact blocker in RESULT.
+
 Run relevant tests under a timeout when practical. If tests hang or fail, fix before returning unless blocked.
 
 Output contract:

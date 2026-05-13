@@ -354,6 +354,7 @@ class Settings:
     max_spend_per_model: dict[str, float] = field(default_factory=dict)
     max_spend_per_day: float | None = None
     max_spend_per_session: float | None = None
+    main_agent_model: str | None = None
 
     # Server configuration.
     host: str = "127.0.0.1"
@@ -554,6 +555,8 @@ class Settings:
                             if "enabled" in pdata:
                                 new_providers[pname] = replace(new_providers[pname], enabled=bool(pdata["enabled"]))
                     updates["providers"] = new_providers
+                if "main_agent_model" in overrides:
+                    updates["main_agent_model"] = overrides["main_agent_model"]
                 if updates:
                     settings = replace(settings, **updates)
             except Exception:
@@ -620,6 +623,7 @@ class Settings:
             "max_cost_per_session": self.max_cost_per_session,
             "max_cost_per_task": self.max_cost_per_task,
             "routing_policies": self.routing_policies,
+            "main_agent_model": self.main_agent_model,
             "providers": {
                 name: self._provider_entry(p) for name, p in self.providers.items()
             },

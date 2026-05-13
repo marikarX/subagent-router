@@ -1,6 +1,6 @@
 {
   "name": "subagent-router",
-  "version": "0.2.3",
+  "version": "0.2.12",
   "description": "Route subagent work from primary coding agents to local, low-cost, or cloud model backends.",
   "homepage": "https://github.com/marikarX/subagent-router#readme",
   "repository": {
