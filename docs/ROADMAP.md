@@ -78,7 +78,6 @@ Subagent Router lets primary coding agents delegate bounded subagent work withou
 | Ollama (Local) | ✅ Stable |
 | OpenRouter | 🔄 Planned |
 | Anthropic | 🔄 Planned |
-| Together AI | 🔄 Planned |
 
 ## Integration Roadmap
 
@@ -89,4 +88,3 @@ Subagent Router lets primary coding agents delegate bounded subagent work withou
 | File Handoff | ✅ Stable |
 | Claude Code | 🔄 Researching |
 | Antigravity | 🔄 Researching |
-| GitHub Copilot Extensions | 🔄 Planned |
